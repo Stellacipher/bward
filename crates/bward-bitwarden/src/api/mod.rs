@@ -19,7 +19,7 @@ const USER_AGENT: &str = concat!("bward/", env!("CARGO_PKG_VERSION"));
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Async HTTP client wrapping Bitwarden's REST endpoints.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ApiClient {
     pub(crate) http: reqwest::Client,
     /// Base for API endpoints, no trailing slash (e.g. `https://api.bitwarden.com`

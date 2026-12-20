@@ -43,6 +43,9 @@ pub enum Request {
     },
     Lock,
     Sync,
+    /// Ask whether the vault changed since the last load. Polled by clients, so
+    /// it does not count as user activity for auto-lock.
+    VaultVersion,
     ListItems,
     ListFolders,
     ListOrganizations,
@@ -89,6 +92,7 @@ pub enum Response {
     },
     HasCachedVault(bool),
     MfaRequired(Vec<MfaMethod>),
+    VaultVersion(u64),
     Items(Vec<VaultItemSummary>),
     Folders(Vec<Folder>),
     Organizations(Vec<Organization>),

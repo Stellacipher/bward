@@ -7,16 +7,15 @@
 
 use std::sync::Arc;
 
-use bward_agent::session::{Activity, ConfigSource, SharedActivity, SharedBackend, serve};
+use bward_agent::session::{Activity, ConfigSource, Shared, SharedActivity, SharedBackend, serve};
 use bward_core::{Backend, BackendState, MfaMethod, mock::MockBackend};
 use bward_ipc::{Request, Response, read_message, write_message};
 use tempfile::TempDir;
 use tokio::io::duplex;
-use tokio::sync::Mutex;
 
 fn shared() -> SharedBackend {
     let boxed: Box<dyn Backend> = Box::new(MockBackend::new());
-    Arc::new(Mutex::new(boxed))
+    Arc::new(Shared::new(boxed))
 }
 
 fn activity() -> SharedActivity {

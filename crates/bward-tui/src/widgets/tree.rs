@@ -187,6 +187,26 @@ impl TreeWidget {
         }
     }
 
+    /// Carry expansion and selection over from a previous tree after a reload.
+    /// Returns false if the selected node no longer exists.
+    pub fn restore_view(&mut self, old: &TreeWidget) -> bool {
+        // Nodes new to this tree keep their default expansion.
+        let known: HashSet<&str> = old.nodes.iter().map(|n| n.id.as_str()).collect();
+        self.expanded.retain(|id| !known.contains(id.as_str()));
+        self.expanded.extend(old.expanded.iter().cloned());
+
+        let selected = old
+            .visible_indices()
+            .get(old.selected)
+            .map(|&i| old.nodes[i].id.clone());
+        let pos = self
+            .visible_indices()
+            .iter()
+            .position(|&i| Some(&self.nodes[i].id) == selected.as_ref());
+        self.selected = pos.unwrap_or(0);
+        pos.is_some()
+    }
+
     fn visible_indices(&self) -> Vec<usize> {
         let mut out = Vec::with_capacity(self.nodes.len());
         for (i, n) in self.nodes.iter().enumerate() {

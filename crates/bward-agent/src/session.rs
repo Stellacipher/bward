@@ -4,14 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bward_core::{
-    Backend, BackendState, Error as CoreError, Folder, Organization, VaultItem, VaultItemData,
+    BackendState, Error as CoreError, Folder, Organization, SyncMode, VaultItem, VaultItemData,
 };
 use bward_ipc::{CodecError, Field, Request, Response, read_message, write_message};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Mutex;
 use tracing::warn;
 
-pub type SharedBackend = Arc<Mutex<Box<dyn Backend>>>;
+pub use crate::shared::{Shared, SharedBackend};
 
 #[derive(Debug, Default)]
 pub struct Activity {
@@ -70,7 +69,9 @@ where
             Err(CodecError::Closed) => return Ok(false),
             Err(e) => return Err(e),
         };
-        activity.touch();
+        if !matches!(req, Request::VaultVersion) {
+            activity.touch();
+        }
         let (resp, shutdown) = handle(&backend, &config, req).await;
         write_message(stream, &resp).await?;
         if shutdown {
@@ -114,6 +115,7 @@ async fn handle(backend: &SharedBackend, config: &ConfigSource, req: Request) ->
             let mut g = backend.lock().await;
             match g.login(&email, &password, &server).await {
                 Ok(bward_core::LoginOutcome::Unlocked) => {
+                    backend.mark_checked(); // login downloads the vault
                     (Response::State(BackendState::Unlocked), false)
                 }
                 Ok(bward_core::LoginOutcome::MfaRequired(methods)) => {
@@ -129,14 +131,22 @@ async fn handle(backend: &SharedBackend, config: &ConfigSource, req: Request) ->
         } => {
             let mut g = backend.lock().await;
             match g.submit_mfa(&code, method).await {
-                Ok(()) => (Response::State(g.state()), false),
+                Ok(()) => {
+                    backend.mark_checked(); // login downloads the vault
+                    (Response::State(g.state()), false)
+                }
                 Err(e) => (Response::Error(e.to_string()), false),
             }
         }
         Request::Unlock { password } => {
             let mut g = backend.lock().await;
             match g.unlock(&password).await {
-                Ok(()) => (Response::State(g.state()), false),
+                Ok(()) => {
+                    // The on-disk vault may be old; catch up without delaying
+                    // the unlock.
+                    backend.refresh_in_background(true);
+                    (Response::State(g.state()), false)
+                }
                 Err(e) => (Response::Error(e.to_string()), false),
             }
         }
@@ -153,14 +163,20 @@ async fn handle(backend: &SharedBackend, config: &ConfigSource, req: Request) ->
             g.lock().await;
             (Response::State(g.state()), false)
         }
-        Request::Sync => {
-            let mut g = backend.lock().await;
-            match g.sync().await {
-                Ok(()) => (Response::Ok, false),
-                Err(e) => (Response::Error(e.to_string()), false),
+        Request::Sync => match backend.refresh(SyncMode::Full).await {
+            Ok(()) => (Response::Ok, false),
+            Err(e) => (Response::Error(e.to_string()), false),
+        },
+        Request::VaultVersion => {
+            let g = backend.lock().await;
+            if let Some(resp) = require_unlocked(g.state()) {
+                return (resp, false);
             }
+            (Response::VaultVersion(g.vault_version()), false)
         }
         Request::ListItems => {
+            // Answer from memory; clients pick up changes via VaultVersion.
+            backend.refresh_in_background(false);
             let g = backend.lock().await;
             if let Some(resp) = require_unlocked(g.state()) {
                 return (resp, false);
@@ -184,6 +200,7 @@ async fn handle(backend: &SharedBackend, config: &ConfigSource, req: Request) ->
             (Response::Organizations(v), false)
         }
         Request::GetSecret { item_id, field } => {
+            backend.ensure_fresh().await;
             let g = backend.lock().await;
             if let Some(resp) = require_unlocked(g.state()) {
                 return (resp, false);
@@ -197,6 +214,9 @@ async fn handle(backend: &SharedBackend, config: &ConfigSource, req: Request) ->
             }
         }
         Request::GetItem { item_id } => {
+            // Saving an edit sends the whole item back, so starting from a stale
+            // copy would undo changes made elsewhere.
+            backend.ensure_fresh().await;
             let g = backend.lock().await;
             if let Some(resp) = require_unlocked(g.state()) {
                 return (resp, false);
@@ -377,13 +397,14 @@ fn get_field(item: &VaultItem, field: &Field) -> Result<String, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bward_core::Backend;
     use bward_core::ItemId;
     use bward_core::mock::MockBackend;
     use tokio::io::duplex;
 
     fn shared(b: MockBackend) -> SharedBackend {
         let boxed: Box<dyn Backend> = Box::new(b);
-        Arc::new(Mutex::new(boxed))
+        Arc::new(Shared::new(boxed))
     }
 
     fn config_in(tmp: &tempfile::TempDir) -> ConfigSource {
@@ -392,6 +413,26 @@ mod tests {
 
     fn activity() -> SharedActivity {
         Arc::new(Activity::new())
+    }
+
+    #[tokio::test]
+    async fn polling_vault_version_does_not_defeat_auto_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = shared(MockBackend::unlocked_with_fixtures());
+        let act = activity();
+        let (mut client, mut server) = duplex(8192);
+        let task = tokio::spawn({
+            let (config, act) = (config_in(&tmp), act.clone());
+            async move { serve(&mut server, backend, config, act).await.unwrap() }
+        });
+        write_message(&mut client, &Request::VaultVersion)
+            .await
+            .unwrap();
+        let resp: Response = read_message(&mut client).await.unwrap();
+        assert_eq!(resp, Response::VaultVersion(0));
+        assert_eq!(act.last(), 0);
+        drop(client);
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -898,7 +939,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn lock_fires_when_activity_is_stale() {
         let mock = MockBackend::unlocked_with_fixtures();
-        let backend: SharedBackend = Arc::new(Mutex::new(Box::new(mock) as Box<dyn Backend>));
+        let backend: SharedBackend = Arc::new(Shared::new(Box::new(mock) as Box<dyn Backend>));
         let act: SharedActivity = Arc::new(Activity::new());
 
         // Store a timestamp 16 minutes in the past relative to real wall clock.

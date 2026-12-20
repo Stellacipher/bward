@@ -7,7 +7,10 @@ pub mod vault;
 
 use std::path::{Path, PathBuf};
 
-pub use account::{AccountData, load_account, save_account};
+pub use account::{
+    AccountData, load_account, load_account_with_key, save_account, save_account_with_key,
+};
+pub use envelope::SealingKey;
 pub use session::SessionData;
 pub use vault::VaultStoreError;
 

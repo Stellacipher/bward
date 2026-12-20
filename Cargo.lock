@@ -342,6 +342,7 @@ name = "bward-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bward-bitwarden",
  "bward-core",
  "bward-ipc",

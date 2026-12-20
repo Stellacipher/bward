@@ -23,6 +23,8 @@ one item at a time, on demand.
 - Create, edit, soft-delete, restore, and permanently delete items.
 - Login with email + master password, including **2FA** (authenticator / email).
 - Works against self-hosted servers (set your server URL during setup).
+- **Stays current:** changes made in other clients are picked up on unlock, in
+  the background every minute, and before a secret is read or an item is edited.
 - **Auto-lock** after inactivity; offline access to the last synced vault.
 
 ## Security model
@@ -32,7 +34,9 @@ one item at a time, on demand.
 - Vault items are decrypted from Bitwarden **EncStrings** — AES-256-CBC with
   encrypt-then-MAC HMAC-SHA256 (constant-time verification); RSA-OAEP unwraps
   organization keys.
-- The local cache (`account.enc`) is sealed with **Argon2id + AES-256-GCM**.
+- The local cache (`account.enc`) is sealed with **Argon2id + AES-256-GCM**. The
+  derived cache key (not the master password) stays in the agent's memory while
+  unlocked so the cache can be updated after a sync.
 - **Reveal-on-demand:** while unlocked, the agent keeps the vault's ciphers
   encrypted in memory and decrypts a single item only when it's requested. Only
   a non-secret index (names, usernames, URI hosts) stays in plaintext.

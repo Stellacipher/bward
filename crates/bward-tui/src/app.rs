@@ -70,6 +70,8 @@ pub struct MainState {
     pub last_tick: Option<Instant>,
     /// Active master-password reprompt, if any. While set, it captures keys.
     pub reprompt: Option<RepromptPrompt>,
+    /// Agent's vault version these items were loaded at.
+    pub vault_version: u64,
 }
 
 impl MainState {
@@ -86,7 +88,36 @@ impl MainState {
             toast: None,
             last_tick: None,
             reprompt: None,
+            vault_version: 0,
         }
+    }
+
+    /// Swap in freshly loaded data, keeping the user's place: filter, search,
+    /// focus and selected item. Fetched secrets are dropped, as they may be the
+    /// old values.
+    pub fn replace_data(&mut self, fresh: MainState) {
+        let selected = self.selected_item().map(|i| i.id.clone());
+        let mut tree = fresh.tree;
+        tree.restore_view(&self.tree);
+        self.tree = tree;
+        self.all_items = fresh.all_items;
+        self.vault_version = fresh.vault_version;
+
+        let items = self.filtered();
+        let last = items.len().saturating_sub(1);
+        let pos = items.iter().position(|i| Some(&i.id) == selected.as_ref());
+        let field = match pos {
+            Some(p) => crate::widgets::detail::copyable_fields(items[p])
+                .len()
+                .saturating_sub(1)
+                .min(self.detail.selected),
+            None => 0,
+        };
+        self.list_selected = pos.unwrap_or(self.list_selected.min(last));
+        self.detail = DetailState {
+            selected: field,
+            ..DetailState::default()
+        };
     }
 
     /// Items matching the current sidebar filter (folder/org/type/trash) and
@@ -266,6 +297,43 @@ mod tests {
             favorite: false,
             deleted: false,
         }
+    }
+
+    #[test]
+    fn replace_data_keeps_place_and_drops_old_secrets() {
+        use crate::widgets::FieldKey;
+        let tree = || TreeWidget::from_data(&[], &[]);
+        let mut s = MainState::new(
+            vec![fake("b", "Bank", None), fake("m", "Mail", None)],
+            tree(),
+        );
+        s.list_selected = 1;
+        s.search = "a".into();
+        s.detail
+            .cached_secrets
+            .insert(FieldKey::Password, zeroize::Zeroizing::new("old".into()));
+        s.detail.revealed.insert(FieldKey::Password);
+
+        let mut fresh = MainState::new(
+            vec![
+                fake("a", "Amazon", None),
+                fake("b", "Bank", None),
+                fake("m", "Mail", None),
+            ],
+            tree(),
+        );
+        fresh.vault_version = 7;
+        s.replace_data(fresh);
+
+        assert_eq!(s.selected_item().unwrap().id, ItemId::new("m"));
+        assert_eq!(s.search, "a");
+        assert_eq!(s.vault_version, 7);
+        assert!(s.detail.cached_secrets.is_empty());
+        assert!(s.detail.revealed.is_empty());
+
+        // Selected item deleted elsewhere: selection stays in range.
+        s.replace_data(MainState::new(vec![fake("b", "Bank", None)], tree()));
+        assert_eq!(s.selected_item().unwrap().id, ItemId::new("b"));
     }
 
     #[test]

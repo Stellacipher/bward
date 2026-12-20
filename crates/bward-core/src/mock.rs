@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, FetchedSync, SyncFetch, SyncMode};
 use crate::error::{Error, Result};
 use crate::types::*;
 
@@ -279,8 +279,19 @@ impl Backend for MockBackend {
         Ok(())
     }
 
-    async fn sync(&mut self) -> Result<()> {
+    fn fetch_sync(&self, _mode: SyncMode) -> Result<SyncFetch> {
+        if self.state != BackendState::Unlocked {
+            return Err(Error::Locked);
+        }
+        Ok(Box::pin(async { Box::new(()) as FetchedSync }))
+    }
+
+    async fn apply_sync(&mut self, _fetched: FetchedSync) -> Result<()> {
         Ok(())
+    }
+
+    fn vault_version(&self) -> u64 {
+        0
     }
 
     fn state(&self) -> BackendState {

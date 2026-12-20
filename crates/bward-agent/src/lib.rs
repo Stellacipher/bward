@@ -1,6 +1,7 @@
 //! bward-agent: daemon that owns the unlocked vault and serves IPC.
 
 pub mod session;
+pub mod shared;
 #[cfg(feature = "tray")]
 pub mod tray;
 
@@ -10,10 +11,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bward_core::Backend;
 use tokio::net::UnixListener;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tracing::{error, info};
 
 use crate::session::{Activity, ConfigSource, SharedActivity, SharedBackend, serve};
+use crate::shared::Shared;
 
 /// Per-user runtime directory for the socket + pid file. Prefers
 /// `$XDG_RUNTIME_DIR` (already mode 0700, owned by the user). When it's unset
@@ -50,13 +52,13 @@ pub async fn run_agent(
     set_socket_mode_600(socket_path)?;
     info!("bward-agent listening on {}", socket_path.display());
 
-    let shared: SharedBackend = Arc::new(Mutex::new(backend));
+    let backend: SharedBackend = Arc::new(Shared::new(backend));
     let activity: SharedActivity = Arc::new(Activity::new());
     activity.touch();
     let stop = Arc::new(Notify::new());
 
     #[cfg(feature = "tray")]
-    tray::start(shared.clone(), stop.clone()).await;
+    tray::start(backend.clone(), stop.clone()).await;
 
     // Load auto-lock duration from config; 15 min default if no config.
     // Clamp to >= 60s to prevent footgun where 0 means "lock immediately".
@@ -71,7 +73,9 @@ pub async fn run_agent(
     // Skip the immediate tick that interval emits on first .tick().
     idle_tick.tick().await;
 
-    let mut sync_tick = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
+    let mut sync_tick = tokio::time::interval(shared::BACKGROUND_CHECK);
+    // After a suspend, check once rather than once per missed tick.
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sync_tick.tick().await; // skip the immediate first tick
 
     loop {
@@ -87,30 +91,17 @@ pub async fn run_agent(
                     .map(|d| d.as_secs()).unwrap_or(0);
                 if now.saturating_sub(activity.last()) >= auto_lock_secs {
                     info!("auto-lock fired (idle {}s)", now - activity.last());
-                    let mut g = shared.lock().await;
+                    let mut g = backend.lock().await;
                     g.lock().await;
                 }
             }
-            _ = sync_tick.tick() => {
-                let mut g = shared.lock().await;
-                if g.state() == bward_core::BackendState::Unlocked {
-                    match g.sync().await {
-                        Ok(()) => {}
-                        Err(bward_core::Error::Network(_)) => {
-                            tracing::debug!("background sync: offline, skipping");
-                        }
-                        Err(e) => {
-                            tracing::warn!("background sync failed: {e}");
-                        }
-                    }
-                }
-            }
+            _ = sync_tick.tick() => backend.refresh_in_background(false),
             accept = listener.accept() => {
                 let (mut stream, _) = match accept {
                     Ok(a) => a,
                     Err(e) => { error!("accept failed: {e}"); continue; }
                 };
-                let backend = shared.clone();
+                let backend = backend.clone();
                 let cfg = config.clone();
                 let act = activity.clone();
                 let stop = stop.clone();

@@ -4,13 +4,14 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use bward_core::{
-    Backend, BackendState, Error as CoreError, Folder as DomainFolder, ItemId, LoginOutcome,
-    MfaMethod as CoreMfaMethod, Organization as DomainOrg, Result as CoreResult, TotpCode,
-    VaultItem, VaultItemSummary,
+    Backend, BackendState, Error as CoreError, FetchedSync, Folder as DomainFolder, ItemId,
+    LoginOutcome, MfaMethod as CoreMfaMethod, Organization as DomainOrg, Result as CoreResult,
+    SyncFetch, SyncMode, TotpCode, VaultItem, VaultItemSummary,
 };
+use sha2::{Digest, Sha256};
 
 use crate::adapter::{Decrypted, convert, reveal_cipher};
-use crate::api::types::{Cipher, SyncResponse};
+use crate::api::types::{Cipher, Profile, SyncResponse};
 use crate::api::{
     ApiClient, ApiError, AuthTokens, LoginOutcome as ApiLoginOutcome, MfaProvider, MfaRequest,
     PasswordLoginRequest,
@@ -20,7 +21,9 @@ use crate::crypto::{
     EncKey, EncString, KdfParams, MacKey, MasterKey, OrgKey, StretchedKey, derive_master_key,
     master_password_hash, stretch_master_key,
 };
-use crate::store::{SessionData, StorePaths, load_account, save_account};
+use crate::store::{
+    SealingKey, SessionData, StorePaths, load_account, load_account_with_key, save_account_with_key,
+};
 
 pub struct BitwardenBackend {
     client: ApiClient,
@@ -29,6 +32,43 @@ pub struct BitwardenBackend {
     server_url: String,
     email: String,
     device_identifier: String,
+    /// Bumped on unlock, mutation and whenever a sync brings new data. Lets a
+    /// fetch detect it was overtaken, and clients detect they must reload.
+    generation: u64,
+}
+
+/// What's needed to rewrite the on-disk cache after a sync.
+struct CacheState {
+    key: SealingKey,
+    kdf: KdfParams,
+    /// `profile.key` as of unlock; a different value means the cache can't be
+    /// safely re-sealed under the password it was opened with.
+    profile_key: String,
+    /// Digest of the vault currently in memory.
+    digest: [u8; 32],
+}
+
+/// Result of the network half of a sync.
+struct Fetched {
+    /// Session and generation the fetch started from.
+    base_refresh_token: String,
+    generation: u64,
+    new_tokens: Option<AuthTokens>,
+    outcome: Result<FetchOutcome, FetchError>,
+}
+
+enum FetchOutcome {
+    Unchanged,
+    Vault {
+        revision: Option<i64>,
+        sync: Box<SyncResponse>,
+    },
+}
+
+enum FetchError {
+    /// The server refused our refresh token: the session is really over.
+    SessionRejected,
+    Api(ApiError),
 }
 
 enum State {
@@ -60,6 +100,10 @@ enum State {
         ciphers: Vec<Cipher>,
         folders: Vec<DomainFolder>,
         organizations: Vec<DomainOrg>,
+        // Server revision the in-memory vault is known to include; `None`
+        // forces the next sync to download.
+        revision: Option<i64>,
+        cache: Box<CacheState>,
     },
 }
 
@@ -78,6 +122,7 @@ impl BitwardenBackend {
             server_url: server_url.to_string(),
             email: email.to_string(),
             device_identifier,
+            generation: 0,
         })
     }
 
@@ -96,6 +141,7 @@ impl BitwardenBackend {
             server_url: String::new(),
             email: String::new(),
             device_identifier,
+            generation: 0,
         })
     }
 
@@ -113,16 +159,7 @@ impl BitwardenBackend {
     ) -> CoreResult<()> {
         let stretched = stretch_master_key(&mk);
         let user_key = decrypt_user_key(&sync.profile.key, &stretched)?;
-        let private_key_der: Option<zeroize::Zeroizing<Vec<u8>>> = match &sync.profile.private_key {
-            Some(pk) => Some(zeroize::Zeroizing::new(decrypt_private_key(pk, &user_key)?)),
-            None => None,
-        };
-        let org_keys = match &private_key_der {
-            Some(der) => unwrap_org_keys(&sync.profile.organizations, der),
-            None => HashMap::new(),
-        };
-        // private_key_der drops here (Zeroizing::Drop zeroes the bytes)
-        drop(private_key_der);
+        let org_keys = decrypt_org_keys(&sync.profile, &user_key)?;
         // mk drops here (ZeroizeOnDrop fires)
         drop(mk);
 
@@ -144,7 +181,13 @@ impl BitwardenBackend {
             server_url: self.server_url.clone(),
             kdf: kdf.clone(),
         };
-        save_account(&self.paths.account, password_for_save, &session, &sync)
+        let cache = Box::new(CacheState {
+            key: SealingKey::derive(password_for_save).map_err(crypto_to_core)?,
+            kdf,
+            profile_key: sync.profile.key.clone(),
+            digest: vault_digest(&sync)?,
+        });
+        save_account_with_key(&self.paths.account, &cache.key, &session, &sync)
             .map_err(|e| CoreError::Backend(format!("save account: {e}")))?;
 
         self.state = State::Unlocked {
@@ -155,7 +198,10 @@ impl BitwardenBackend {
             ciphers: sync.ciphers,
             folders,
             organizations,
+            revision: None,
+            cache,
         };
+        self.generation += 1;
         Ok(())
     }
 
@@ -168,27 +214,35 @@ impl BitwardenBackend {
         }
     }
 
-    /// Refresh the access token; on failure wipe the session and go LoggedOut.
+    /// Refresh the access token. If the server rejects the session, wipe it and
+    /// go LoggedOut; any other failure (offline, 5xx) leaves everything in place.
     /// Returns the new access token on success. Also updates stored tokens.
     async fn refresh_or_logout(&mut self, refresh_token: &str) -> CoreResult<String> {
         match self.client.refresh(refresh_token).await {
             Ok(new_tokens) => {
                 let access = new_tokens.access_token.clone();
                 if let State::Unlocked { tokens, .. } = &mut self.state {
-                    *tokens = new_tokens;
+                    adopt_tokens(tokens, new_tokens);
                 }
                 Ok(access)
             }
-            Err(_) => {
+            Err(e) if session_rejected(&e) => {
                 let _ = std::fs::remove_file(&self.paths.account);
                 self.state = State::LoggedOut;
                 Err(CoreError::LoggedOut)
             }
+            Err(e) => Err(api_to_core(e)),
         }
     }
 
     /// Re-sync after a mutation; tolerate failure (the mutation already succeeded).
-    async fn resync_tolerant(&mut self) {
+    async fn resync_after_mutation(&mut self) {
+        // Anything fetched before the mutation is now out of date, and if the
+        // sync below fails the next one must not be skipped as "unchanged".
+        self.generation += 1;
+        if let State::Unlocked { revision, .. } = &mut self.state {
+            *revision = None;
+        }
         if let Err(e) = self.sync().await {
             tracing::warn!("post-mutation sync failed: {e}");
         }
@@ -376,13 +430,14 @@ impl Backend for BitwardenBackend {
     }
 
     async fn unlock(&mut self, password: &str) -> CoreResult<()> {
-        let account = load_account(&self.paths.account, password).map_err(|_| {
-            bward_log::audit(
-                bward_log::AuditEvent::Unlock,
-                &[bward_log::Field::outcome(bward_log::Outcome::Denied)],
-            );
-            CoreError::BadPassword
-        })?;
+        let (account, key) =
+            load_account_with_key(&self.paths.account, password).map_err(|_| {
+                bward_log::audit(
+                    bward_log::AuditEvent::Unlock,
+                    &[bward_log::Field::outcome(bward_log::Outcome::Denied)],
+                );
+                CoreError::BadPassword
+            })?;
         let session = account.session;
         let sync = account.vault;
         self.client = ApiClient::new(&session.server_url, session.device_identifier.clone())
@@ -396,16 +451,7 @@ impl Backend for BitwardenBackend {
 
         let stretched = stretch_master_key(&mk);
         let user_key = decrypt_user_key(&sync.profile.key, &stretched)?;
-        let private_key_der: Option<zeroize::Zeroizing<Vec<u8>>> = match &sync.profile.private_key {
-            Some(pk) => Some(zeroize::Zeroizing::new(decrypt_private_key(pk, &user_key)?)),
-            None => None,
-        };
-        let org_keys = match &private_key_der {
-            Some(der) => unwrap_org_keys(&sync.profile.organizations, der),
-            None => HashMap::new(),
-        };
-        // private_key_der drops here (Zeroizing::Drop zeroes the bytes)
-        drop(private_key_der);
+        let org_keys = decrypt_org_keys(&sync.profile, &user_key)?;
         // mk drops here (ZeroizeOnDrop fires)
         drop(mk);
 
@@ -418,8 +464,8 @@ impl Backend for BitwardenBackend {
         drop(items);
 
         // Don't block unlock on a token refresh. We keep the stored refresh
-        // token and leave the access token empty; the first sync() lazily
-        // refreshes on a 401 (see the Unauthorized arm there), so the network
+        // token and leave the access token empty; the first sync refreshes it
+        // (the agent starts one in the background right after unlock), so the network
         // round-trip stays off the unlock critical path and the cached vault
         // appears immediately.
         let tokens = AuthTokens {
@@ -428,6 +474,12 @@ impl Backend for BitwardenBackend {
             expires_at_unix: 0,
             trust_device_token: session.trust_device_token,
         };
+        let cache = Box::new(CacheState {
+            key,
+            kdf: session.kdf,
+            profile_key: sync.profile.key.clone(),
+            digest: vault_digest(&sync)?,
+        });
 
         self.state = State::Unlocked {
             user_key,
@@ -437,7 +489,10 @@ impl Backend for BitwardenBackend {
             ciphers: sync.ciphers,
             folders,
             organizations,
+            revision: None,
+            cache,
         };
+        self.generation += 1;
         bward_log::audit(
             bward_log::AuditEvent::Unlock,
             &[bward_log::Field::outcome(bward_log::Outcome::Ok)],
@@ -472,7 +527,27 @@ impl Backend for BitwardenBackend {
         Ok(())
     }
 
-    async fn sync(&mut self) -> CoreResult<()> {
+    fn fetch_sync(&self, mode: SyncMode) -> CoreResult<SyncFetch> {
+        let State::Unlocked {
+            tokens, revision, ..
+        } = &self.state
+        else {
+            return Err(CoreError::Locked);
+        };
+        let known = match mode {
+            SyncMode::IfChanged => *revision,
+            SyncMode::Full => None,
+        };
+        let fetch = fetch(self.client.clone(), tokens.clone(), known, self.generation);
+        Ok(Box::pin(
+            async move { Box::new(fetch.await) as FetchedSync },
+        ))
+    }
+
+    async fn apply_sync(&mut self, fetched: FetchedSync) -> CoreResult<()> {
+        let fetched = *fetched
+            .downcast::<Fetched>()
+            .map_err(|_| CoreError::Backend("sync result from a different backend".into()))?;
         let State::Unlocked {
             tokens,
             user_key,
@@ -481,45 +556,96 @@ impl Backend for BitwardenBackend {
             ciphers,
             folders,
             organizations,
-            ..
+            revision,
+            cache,
         } = &mut self.state
         else {
             return Err(CoreError::Locked);
         };
 
-        let sync_resp = match self.client.sync(&tokens.access_token).await {
-            Ok(s) => s,
-            Err(ApiError::Unauthorized) => {
-                let new_tokens = match self.client.refresh(&tokens.refresh_token).await {
-                    Ok(t) => t,
-                    Err(_) => {
-                        let _ = std::fs::remove_file(&self.paths.account);
-                        self.state = State::LoggedOut;
-                        return Err(CoreError::LoggedOut);
-                    }
-                };
-                let resp = self
-                    .client
-                    .sync(&new_tokens.access_token)
-                    .await
-                    .map_err(api_to_core)?;
-                *tokens = new_tokens;
-                resp
-            }
-            Err(e) => return Err(api_to_core(e)),
-        };
+        // Another call may have refreshed the session while we were fetching;
+        // only touch the session we started from.
+        let same_session = tokens.refresh_token == fetched.base_refresh_token;
+        let mut tokens_rotated = false;
+        if same_session && let Some(new) = fetched.new_tokens {
+            tokens_rotated = new.refresh_token != tokens.refresh_token;
+            adopt_tokens(tokens, new);
+        }
 
-        let Decrypted {
-            items: new_items,
-            folders: new_folders,
-            organizations: new_orgs,
-        } = convert(&sync_resp, user_key, org_keys);
-        let cipher_count = sync_resp.ciphers.len();
-        *summaries = new_items.iter().map(|i| i.summary.clone()).collect();
-        drop(new_items);
-        *ciphers = sync_resp.ciphers;
-        *folders = new_folders;
-        *organizations = new_orgs;
+        let (new_revision, sync) = match fetched.outcome {
+            Ok(FetchOutcome::Unchanged) => return Ok(()),
+            Ok(FetchOutcome::Vault { revision, sync }) => (revision, sync),
+            Err(FetchError::SessionRejected) if same_session => {
+                let _ = std::fs::remove_file(&self.paths.account);
+                self.state = State::LoggedOut;
+                return Err(CoreError::LoggedOut);
+            }
+            Err(FetchError::SessionRejected) => return Ok(()),
+            Err(FetchError::Api(e)) => return Err(api_to_core(e)),
+        };
+        if self.generation != fetched.generation {
+            tracing::debug!("discarding sync overtaken by a newer change");
+            return Ok(());
+        }
+
+        // The wrapped user key changes when the master password, KDF or the
+        // user key itself changes. If our user key can't open the account's
+        // private key any more, it can't open the items either: keep what we
+        // have instead of replacing it with an empty vault.
+        let rewrapped = sync.profile.key != cache.profile_key;
+        match decrypt_org_keys(&sync.profile, user_key) {
+            Ok(keys) if sync.profile.private_key.is_some() => *org_keys = keys,
+            Ok(_) if !rewrapped => {}
+            Err(_) if !rewrapped => {
+                tracing::warn!("could not refresh organization keys; keeping the old ones");
+            }
+            _ => {
+                return Err(CoreError::Backend(
+                    "account keys changed on the server; remove this account and log in again"
+                        .into(),
+                ));
+            }
+        }
+
+        *revision = new_revision;
+        let digest = vault_digest(&sync)?;
+        let changed = digest != cache.digest;
+
+        // Persist so the next unlock starts from this vault. After a master
+        // password change the file would be sealed under the old password while
+        // its keys need the new one, and nothing could open it: skip that.
+        if rewrapped {
+            tracing::warn!("master password changed elsewhere; not updating the local cache");
+        } else if changed || tokens_rotated {
+            let session = SessionData {
+                refresh_token: tokens.refresh_token.clone(),
+                trust_device_token: tokens.trust_device_token.clone(),
+                device_identifier: self.device_identifier.clone(),
+                email: self.email.clone(),
+                server_url: self.server_url.clone(),
+                kdf: cache.kdf.clone(),
+            };
+            if let Err(e) = save_account_with_key(&self.paths.account, &cache.key, &session, &sync)
+            {
+                tracing::warn!("could not update the local cache: {e}");
+            }
+        }
+
+        let cipher_count = sync.ciphers.len();
+        if changed {
+            let Decrypted {
+                items,
+                folders: new_folders,
+                organizations: new_orgs,
+            } = convert(&sync, user_key, org_keys);
+            *summaries = items.iter().map(|i| i.summary.clone()).collect();
+            drop(items);
+            *ciphers = sync.ciphers;
+            *folders = new_folders;
+            *organizations = new_orgs;
+            cache.digest = digest;
+            self.generation += 1;
+        }
         bward_log::audit(
             bward_log::AuditEvent::Sync,
             &[
@@ -527,14 +653,11 @@ impl Backend for BitwardenBackend {
                 bward_log::Field::item_count(cipher_count),
             ],
         );
-
-        // NOTE: vault.enc is NOT re-saved here. Doing so would require holding
-        // the master password in RAM throughout the session; we deliberately
-        // drop it after unlock. Background sync updates in-memory state only;
-        // the disk cache stays at "last full unlock" snapshot. Plan C/D may
-        // revisit if persistent fresh cache becomes important.
-
         Ok(())
+    }
+
+    fn vault_version(&self) -> u64 {
+        self.generation
     }
 
     fn state(&self) -> BackendState {
@@ -626,7 +749,7 @@ impl Backend for BitwardenBackend {
                 bward_log::Field::outcome(bward_log::Outcome::Ok),
             ],
         );
-        self.resync_tolerant().await;
+        self.resync_after_mutation().await;
         Ok(())
     }
 
@@ -668,7 +791,7 @@ impl Backend for BitwardenBackend {
                 bward_log::Field::outcome(bward_log::Outcome::Ok),
             ],
         );
-        self.resync_tolerant().await;
+        self.resync_after_mutation().await;
         Ok(())
     }
 
@@ -693,7 +816,7 @@ impl Backend for BitwardenBackend {
                 bward_log::Field::outcome(bward_log::Outcome::Ok),
             ],
         );
-        self.resync_tolerant().await;
+        self.resync_after_mutation().await;
         Ok(())
     }
 
@@ -718,7 +841,7 @@ impl Backend for BitwardenBackend {
                 bward_log::Field::outcome(bward_log::Outcome::Ok),
             ],
         );
-        self.resync_tolerant().await;
+        self.resync_after_mutation().await;
         Ok(())
     }
 
@@ -743,9 +866,102 @@ impl Backend for BitwardenBackend {
                 bward_log::Field::outcome(bward_log::Outcome::Ok),
             ],
         );
-        self.resync_tolerant().await;
+        self.resync_after_mutation().await;
         Ok(())
     }
+}
+
+/// Network half of a sync: refresh the session if needed, then download the
+/// vault unless the server still reports the `known` revision.
+async fn fetch(
+    client: ApiClient,
+    tokens: AuthTokens,
+    known: Option<i64>,
+    generation: u64,
+) -> Fetched {
+    let mut new_tokens = None;
+    // Right after unlock there is no access token yet, so don't bother trying.
+    let mut result = if tokens.access_token.is_empty() {
+        Err(ApiError::Unauthorized)
+    } else {
+        fetch_vault(&client, &tokens.access_token, known).await
+    };
+    let outcome = if matches!(result, Err(ApiError::Unauthorized)) {
+        match client.refresh(&tokens.refresh_token).await {
+            Ok(t) => {
+                result = fetch_vault(&client, &t.access_token, known).await;
+                new_tokens = Some(t);
+                result.map_err(FetchError::Api)
+            }
+            Err(e) if session_rejected(&e) => Err(FetchError::SessionRejected),
+            Err(e) => Err(FetchError::Api(e)),
+        }
+    } else {
+        result.map_err(FetchError::Api)
+    };
+    Fetched {
+        base_refresh_token: tokens.refresh_token.clone(),
+        generation,
+        new_tokens,
+        outcome,
+    }
+}
+
+async fn fetch_vault(
+    client: &ApiClient,
+    access_token: &str,
+    known: Option<i64>,
+) -> Result<FetchOutcome, ApiError> {
+    // Read the revision *before* the vault: a change landing in between then
+    // shows up as a newer revision next time instead of being missed.
+    let revision = match client.revision_date(access_token).await {
+        Ok(r) => Some(r),
+        Err(e @ (ApiError::Unauthorized | ApiError::Network(_))) => return Err(e),
+        // Server without a usable revision endpoint: always download.
+        Err(ApiError::Http { status: 404, .. } | ApiError::BadResponseContent(_)) => None,
+        Err(e) if known.is_some() => return Err(e),
+        Err(_) => None,
+    };
+    if known.is_some() && revision == known {
+        return Ok(FetchOutcome::Unchanged);
+    }
+    let sync = Box::new(client.sync(access_token).await?);
+    Ok(FetchOutcome::Vault { revision, sync })
+}
+
+/// Whether a failed token refresh means the session is over, as opposed to the
+/// server being unreachable or unwell.
+fn session_rejected(e: &ApiError) -> bool {
+    matches!(
+        e,
+        ApiError::InvalidGrant(_) | ApiError::Unauthorized | ApiError::Http { status: 400, .. }
+    )
+}
+
+/// Replace `tokens`, keeping the device-trust token that refresh responses omit.
+fn adopt_tokens(tokens: &mut AuthTokens, mut new: AuthTokens) {
+    if new.trust_device_token.is_none() {
+        new.trust_device_token = tokens.trust_device_token.take();
+    }
+    *tokens = new;
+}
+
+fn vault_digest(sync: &SyncResponse) -> CoreResult<[u8; 32]> {
+    let json =
+        serde_json::to_vec(sync).map_err(|e| CoreError::Backend(format!("hash vault: {e}")))?;
+    Ok(Sha256::digest(&json).into())
+}
+
+/// Unwrap the keys of every organization the account belongs to.
+fn decrypt_org_keys(
+    profile: &Profile,
+    user_key: &StretchedKey,
+) -> CoreResult<HashMap<bward_core::OrgId, OrgKey>> {
+    let Some(pk) = &profile.private_key else {
+        return Ok(HashMap::new());
+    };
+    let der = zeroize::Zeroizing::new(decrypt_private_key(pk, user_key)?);
+    Ok(unwrap_org_keys(&profile.organizations, &der))
 }
 
 fn api_mfa_to_core(p: &MfaProvider) -> Option<CoreMfaMethod> {

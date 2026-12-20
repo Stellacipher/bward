@@ -1,3 +1,7 @@
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
+
 use async_trait::async_trait;
 
 use crate::error::Result;
@@ -5,6 +9,23 @@ use crate::types::{
     BackendState, Folder, ItemId, LoginOutcome, MfaMethod, Organization, TotpCode, VaultItem,
     VaultItemSummary,
 };
+
+/// How hard a sync should try to avoid downloading the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Ask the server whether anything changed; download only if it did.
+    IfChanged,
+    /// Always download the whole vault.
+    Full,
+}
+
+/// Backend-specific result of the network half of a sync. Opaque to callers:
+/// hand it back to [`Backend::apply_sync`] on the backend that produced it.
+pub type FetchedSync = Box<dyn Any + Send>;
+
+/// Network half of a sync. Borrows nothing from the backend, so it can be
+/// awaited without holding the backend's lock.
+pub type SyncFetch = Pin<Box<dyn Future<Output = FetchedSync> + Send>>;
 
 #[async_trait]
 pub trait Backend: Send {
@@ -16,7 +37,24 @@ pub trait Backend: Send {
     /// Check a master password without changing state. Used to satisfy the
     /// per-item master-password reprompt before revealing a protected item.
     async fn verify_password(&self, password: &str) -> Result<bool>;
-    async fn sync(&mut self) -> Result<()>;
+
+    /// Start the network half of a sync. Errors if the vault isn't unlocked;
+    /// network failures are carried in the result and surface in `apply_sync`.
+    fn fetch_sync(&self, mode: SyncMode) -> Result<SyncFetch>;
+
+    /// Install a fetched sync. A fetch that was overtaken by a mutation or a
+    /// new session is discarded rather than overwriting newer data.
+    async fn apply_sync(&mut self, fetched: FetchedSync) -> Result<()>;
+
+    /// Full sync in one step, for callers that already hold the backend.
+    async fn sync(&mut self) -> Result<()> {
+        let fetched = self.fetch_sync(SyncMode::Full)?.await;
+        self.apply_sync(fetched).await
+    }
+
+    /// Changes whenever the vault contents may have changed. Clients compare
+    /// it to decide when to reload.
+    fn vault_version(&self) -> u64;
 
     /// Forget the current account: drop any cached vault/session and reset to
     /// the LoggedOut state. Idempotent — safe to call when already logged out.

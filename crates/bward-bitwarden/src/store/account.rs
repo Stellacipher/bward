@@ -1,7 +1,7 @@
 //! The account cache: session + vault, sealed together in one envelope.
 //!
-//! Session and vault are always written together (at unlock) and read together
-//! (at unlock), so they share a single Argon2id-derived key — one derivation
+//! Session and vault are always written together (at login and after a sync
+//! that changed something) and read together (at unlock), so they share a single Argon2id-derived key — one derivation
 //! per unlock instead of two.
 
 use std::path::Path;
@@ -9,6 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::api::types::SyncResponse;
+use crate::store::envelope::SealingKey;
 use crate::store::session::SessionData;
 use crate::store::vault::VaultStoreError;
 use crate::store::{ensure_parent_dir, envelope, set_file_mode_600, sibling_tempfile};
@@ -35,9 +36,20 @@ pub fn save_account(
     session: &SessionData,
     vault: &SyncResponse,
 ) -> Result<(), VaultStoreError> {
+    let key = SealingKey::derive(password).map_err(VaultStoreError::Crypto)?;
+    save_account_with_key(path, &key, session, vault)
+}
+
+/// Like [`save_account`], but with an already-derived key (no Argon2id).
+pub fn save_account_with_key(
+    path: &Path,
+    key: &SealingKey,
+    session: &SessionData,
+    vault: &SyncResponse,
+) -> Result<(), VaultStoreError> {
     let json =
         serde_json::to_vec(&AccountRef { session, vault }).map_err(VaultStoreError::Serialize)?;
-    let env = envelope::seal(password, &json).map_err(VaultStoreError::Crypto)?;
+    let env = key.seal(&json).map_err(VaultStoreError::Crypto)?;
 
     ensure_parent_dir(path).map_err(VaultStoreError::Io)?;
     let tmp = sibling_tempfile(path);
@@ -49,10 +61,18 @@ pub fn save_account(
 
 /// Open `account.enc`, deriving the key once and returning both halves.
 pub fn load_account(path: &Path, password: &str) -> Result<AccountData, VaultStoreError> {
+    load_account_with_key(path, password).map(|(account, _)| account)
+}
+
+/// Like [`load_account`], but also returns the key for later rewrites.
+pub fn load_account_with_key(
+    path: &Path,
+    password: &str,
+) -> Result<(AccountData, SealingKey), VaultStoreError> {
     let env = std::fs::read(path).map_err(VaultStoreError::Io)?;
-    let json = envelope::open(password, &env).map_err(VaultStoreError::Crypto)?;
+    let (json, key) = envelope::open_with_key(password, &env).map_err(VaultStoreError::Crypto)?;
     let account: AccountData = serde_json::from_slice(&json).map_err(VaultStoreError::Serialize)?;
-    Ok(account)
+    Ok((account, key))
 }
 
 #[cfg(test)]

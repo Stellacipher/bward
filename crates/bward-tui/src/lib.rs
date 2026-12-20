@@ -37,8 +37,19 @@ use crate::widgets::{
     TreeWidget,
 };
 
+/// Version and local build time, e.g. `0.1.0 (built 2026-01-31 14:05)`.
+pub const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (built ",
+    env!("BWARD_BUILD_DATE"),
+    ")"
+);
+
 /// How often the in-flight spinner overlay advances a frame.
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
+
+/// How often the main screen asks the agent whether the vault changed.
+const VERSION_POLL: Duration = Duration::from_secs(3);
 
 /// Bundles the terminal and the agent connection so request round-trips can
 /// animate a spinner overlay while awaiting the reply.
@@ -173,15 +184,23 @@ async fn decide_initial_screen<B: Backend>(ui: &mut Ui<'_, B>) -> Result<Screen>
 async fn fetch_tree_data<B: Backend>(
     ui: &mut Ui<'_, B>,
 ) -> Result<(Vec<bward_core::Folder>, Vec<bward_core::Organization>)> {
-    let folders = match ui.request(&Request::ListFolders, "Loading vault…").await? {
+    let folders = ui.request(&Request::ListFolders, "Loading vault…").await?;
+    let orgs = ui
+        .request(&Request::ListOrganizations, "Loading vault…")
+        .await?;
+    tree_data(folders, orgs)
+}
+
+fn tree_data(
+    folders: Response,
+    orgs: Response,
+) -> Result<(Vec<bward_core::Folder>, Vec<bward_core::Organization>)> {
+    let folders = match folders {
         Response::Folders(v) => v,
         Response::Error(e) => anyhow::bail!("agent: {e}"),
         other => anyhow::bail!("unexpected ListFolders response: {other:?}"),
     };
-    let orgs = match ui
-        .request(&Request::ListOrganizations, "Loading vault…")
-        .await?
-    {
+    let orgs = match orgs {
         Response::Organizations(v) => v,
         Response::Error(e) => anyhow::bail!("agent: {e}"),
         other => anyhow::bail!("unexpected ListOrganizations response: {other:?}"),
@@ -189,17 +208,61 @@ async fn fetch_tree_data<B: Backend>(
     Ok((folders, orgs))
 }
 
-async fn load_main<B: Backend>(ui: &mut Ui<'_, B>) -> Result<MainState> {
-    let items = match ui.request(&Request::ListItems, "Loading vault…").await? {
+/// Requests that make up a main-screen load. The version comes first: if the
+/// vault changes while we load, the next poll sees a newer one and reloads.
+const MAIN_REQUESTS: [Request; 4] = [
+    Request::VaultVersion,
+    Request::ListItems,
+    Request::ListFolders,
+    Request::ListOrganizations,
+];
+
+fn build_main([version, items, folders, orgs]: [Response; 4]) -> Result<MainState> {
+    let version = match version {
+        Response::VaultVersion(v) => v,
+        Response::Error(e) => anyhow::bail!("agent: {e}"),
+        other => anyhow::bail!("unexpected VaultVersion response: {other:?}"),
+    };
+    let items = match items {
         Response::Items(v) => v,
         Response::Error(e) => anyhow::bail!("agent: {e}"),
         other => anyhow::bail!("unexpected ListItems response: {other:?}"),
     };
-    let (folders, orgs) = fetch_tree_data(ui).await?;
+    let (folders, orgs) = tree_data(folders, orgs)?;
     let mut tree = TreeWidget::from_data(&folders, &orgs);
     let trash = items.iter().filter(|i| i.deleted).count();
     tree.set_trash_count(trash);
-    Ok(MainState::new(items, tree))
+    let mut main = MainState::new(items, tree);
+    main.vault_version = version;
+    Ok(main)
+}
+
+async fn load_main<B: Backend>(ui: &mut Ui<'_, B>) -> Result<MainState> {
+    let mut responses = Vec::with_capacity(MAIN_REQUESTS.len());
+    for req in &MAIN_REQUESTS {
+        responses.push(ui.request(req, "Loading vault…").await?);
+    }
+    build_main(responses.try_into().expect("one response per request"))
+}
+
+/// Reload the main screen if the agent's vault changed since it was loaded.
+/// Silent (no spinner). Only connection failures are errors; a vault that got
+/// locked in the meantime is left for the next user action to report.
+async fn reload_if_changed(stream: &mut UnixStream, main: &mut MainState) -> Result<()> {
+    write_message(stream, &Request::VaultVersion).await?;
+    match read_message::<_, Response>(stream).await? {
+        Response::VaultVersion(v) if v != main.vault_version => {}
+        _ => return Ok(()),
+    }
+    let mut responses = Vec::with_capacity(MAIN_REQUESTS.len());
+    for req in &MAIN_REQUESTS {
+        write_message(stream, req).await?;
+        responses.push(read_message::<_, Response>(stream).await?);
+    }
+    if let Ok(fresh) = build_main(responses.try_into().expect("one response per request")) {
+        main.replace_data(fresh);
+    }
+    Ok(())
 }
 
 async fn drive<B: Backend>(
@@ -212,6 +275,8 @@ async fn drive<B: Backend>(
 ) -> Result<()> {
     let mut clipboard = ManagedClipboard::new(clipboard);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut version_poll = tokio::time::interval(VERSION_POLL);
+    version_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let km = ui.keymap;
         ui.terminal
@@ -260,6 +325,15 @@ async fn drive<B: Backend>(
                         // Just update the countdown.
                         t.seconds_remaining = crate::totp::seconds_remaining(now);
                     }
+                }
+            }
+            _ = version_poll.tick() => {
+                if let Screen::Main(m) = &mut screen
+                    && let Err(e) = reload_if_changed(ui.stream, m).await
+                {
+                    screen = Screen::AgentDied(agent_died::AgentDiedState {
+                        reason: format!("{e}"),
+                    });
                 }
             }
             event = events.next() => {
@@ -341,6 +415,47 @@ fn render_screen(f: &mut ratatui::prelude::Frame<'_>, screen: &Screen, keymap: &
             crate::widgets::form::render(f, area, s);
         }
         Screen::Confirm(s) => confirm::render(f, s),
+    }
+    render_version(f);
+}
+
+/// Show the version in the bottom-right corner, on the screen's border so it
+/// never covers the key hints.
+fn render_version(f: &mut ratatui::prelude::Frame<'_>) {
+    let area = f.area();
+    let text = format!(" v{VERSION} ");
+    let width = text.len() as u16;
+    // Keep the corner glyph visible; skip entirely if there's no room.
+    if area.height == 0 || area.width < width + 2 {
+        return;
+    }
+    let spot = ratatui::layout::Rect::new(area.right() - width - 1, area.bottom() - 1, width, 1);
+    f.render_widget(ratatui::widgets::Paragraph::new(text), spot);
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn bottom_row(width: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, 20)).unwrap();
+        let screen = Screen::Main(MainState::new(vec![], TreeWidget::from_data(&[], &[])));
+        let km = Keymap::new(bward_core::KeybindMode::Vim);
+        t.draw(|f| render_screen(f, &screen, &km)).unwrap();
+        let buf = t.backend().buffer();
+        (0..width).map(|x| buf[(x, 19)].symbol()).collect()
+    }
+
+    #[test]
+    fn version_is_shown_bottom_right() {
+        let row = bottom_row(100);
+        assert!(row.ends_with(&format!(" v{VERSION} ┘")), "{row}");
+    }
+
+    #[test]
+    fn version_is_skipped_when_too_narrow() {
+        assert!(!bottom_row(20).contains("built"));
     }
 }
 
@@ -668,11 +783,16 @@ async fn handle_main<B: Backend>(
             Ok(Transition::Stay)
         }
         Some(Action::Resync) => {
-            let _ = ui.request(&Request::Sync, "Syncing vault…").await?;
-            if let Ok(fresh) = load_main(ui).await {
-                *state = fresh;
+            match ui.request(&Request::Sync, "Syncing vault…").await? {
+                Response::Error(e) => {
+                    state.toast = Some(Toast::error(format!("resync failed: {e}")));
+                }
+                _ => {
+                    let fresh = load_main(ui).await?;
+                    state.replace_data(fresh);
+                    state.toast = Some(Toast::info("resynced"));
+                }
             }
-            state.toast = Some(Toast::info("resynced"));
             Ok(Transition::Stay)
         }
         Some(Action::OpenUri) => {
@@ -792,32 +912,25 @@ async fn copy_field<B: Backend>(
     let Some(item) = state.selected_item().cloned() else {
         return Ok(());
     };
-    let value = match state.detail.cached_secrets.get(&fk).cloned() {
-        Some(v) => v,
-        None => {
-            let resp = ui
-                .request(
-                    &Request::GetSecret {
-                        item_id: item.id.clone(),
-                        field: f,
-                    },
-                    "Fetching…",
-                )
-                .await?;
-            match resp {
-                Response::Secret(s) => {
-                    let z = zeroize::Zeroizing::new(s);
-                    state.detail.cached_secrets.insert(fk, z.clone());
-                    z
-                }
-                Response::Error(e) => {
-                    state.toast = Some(Toast::error(format!("{label}: {e}")));
-                    return Ok(());
-                }
-                _ => return Ok(()),
-            }
+    // Always ask the agent: a value revealed earlier may have changed since.
+    let resp = ui
+        .request(
+            &Request::GetSecret {
+                item_id: item.id.clone(),
+                field: f,
+            },
+            "Fetching…",
+        )
+        .await?;
+    let value = match resp {
+        Response::Secret(s) => zeroize::Zeroizing::new(s),
+        Response::Error(e) => {
+            state.toast = Some(Toast::error(format!("{label}: {e}")));
+            return Ok(());
         }
+        _ => return Ok(()),
     };
+    state.detail.cached_secrets.insert(fk, value.clone());
     clipboard
         .copy(&value, Targets::BOTH)
         .map_err(|e| anyhow::anyhow!("clipboard: {e}"))?;
@@ -844,7 +957,7 @@ fn gated_ipc_field(item: &bward_core::VaultItemSummary, fk: &FieldKey) -> Option
 }
 
 /// Toggle reveal for a single field: hide it if already revealed, otherwise
-/// fetch it (once) and mark it revealed. Non-gated fields are a no-op.
+/// fetch the current value and mark it revealed. Non-gated fields are a no-op.
 async fn reveal_field<B: Backend>(
     state: &mut MainState,
     ui: &mut Ui<'_, B>,
@@ -860,29 +973,27 @@ async fn reveal_field<B: Backend>(
     let Some(field) = gated_ipc_field(&item, &fk) else {
         return Ok(()); // nothing to reveal for an always-shown field
     };
-    if !state.detail.cached_secrets.contains_key(&fk) {
-        match ui
-            .request(
-                &Request::GetSecret {
-                    item_id: item.id.clone(),
-                    field,
-                },
-                "Fetching…",
-            )
-            .await?
-        {
-            Response::Secret(s) => {
-                state
-                    .detail
-                    .cached_secrets
-                    .insert(fk.clone(), zeroize::Zeroizing::new(s));
-            }
-            Response::Error(e) => {
-                state.toast = Some(Toast::error(format!("fetch: {e}")));
-                return Ok(());
-            }
-            _ => return Ok(()),
+    match ui
+        .request(
+            &Request::GetSecret {
+                item_id: item.id.clone(),
+                field,
+            },
+            "Fetching…",
+        )
+        .await?
+    {
+        Response::Secret(s) => {
+            state
+                .detail
+                .cached_secrets
+                .insert(fk.clone(), zeroize::Zeroizing::new(s));
         }
+        Response::Error(e) => {
+            state.toast = Some(Toast::error(format!("fetch: {e}")));
+            return Ok(());
+        }
+        _ => return Ok(()),
     }
     state.detail.revealed.insert(fk);
     Ok(())

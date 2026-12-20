@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(name = "bward", version, about = "Bitwarden TUI")]
+#[command(name = "bward", version = bward_tui::VERSION, about = "Bitwarden TUI")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,

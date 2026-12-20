@@ -8,7 +8,7 @@ pub mod types;
 #[cfg(feature = "mock")]
 pub mod mock;
 
-pub use backend::Backend;
+pub use backend::{Backend, FetchedSync, SyncFetch, SyncMode};
 pub use config::{Config, KeybindMode};
 pub use error::{Error, Result};
 pub use types::*;
